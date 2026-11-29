@@ -31,6 +31,7 @@ require_once __DIR__.'/classes/VatNumberFormat.php';
 require_once __DIR__.'/classes/VatNumberCheck.php';
 require_once __DIR__.'/classes/VatNumberViesUnavailableException.php';
 require_once __DIR__.'/classes/VatNumberViesClient.php';
+require_once __DIR__.'/classes/VatNumberOrderHold.php';
 
 /**
  * VatNumber module
@@ -56,8 +57,45 @@ class VatNumber extends TaxManagerModule
     /** The queue is filled this many batches ahead of what one run checks. */
     const CRON_QUEUE_AHEAD_FACTOR = 5;
 
-    /** Wall clock budget of one cron run, seconds. */
-    const CRON_TIME_BUDGET_SECONDS = 120;
+    /**
+     * Wall clock budget of one cron run, seconds. Kept below the common
+     * 60 second gateway timeout of web servers in front of PHP, so a run
+     * called from a browser or a web cron always gets its answer back.
+     */
+    const CRON_TIME_BUDGET_SECONDS = 40;
+
+    /**
+     * What happens when VIES cannot answer while a customer saves a VAT
+     * number (setting VATNUMBER_UNAVAILABLE_MODE):
+     *   block - the number is refused until VIES answers; every exempt
+     *           order is backed by a confirmed number (the classic flow)
+     *   tax   - accepted provisionally, VAT is charged until confirmed
+     *   hold  - accepted provisionally and exempt; paid orders wait in the
+     *           "awaiting VAT check" status until the number is confirmed
+     */
+    const MODE_BLOCK = 'block';
+    const MODE_TAX = 'tax';
+    const MODE_HOLD = 'hold';
+
+    /** Names of the order status for held orders, per language ISO code. */
+    const HOLD_STATE_NAMES = [
+        'en' => 'Awaiting VAT number check',
+        'nl' => 'Wacht op btw-controle',
+        'de' => 'Wartet auf USt-IdNr.-Pruefung',
+        'fr' => 'En attente du controle TVA',
+        'es' => 'Pendiente de control de IVA',
+        'it' => 'In attesa del controllo IVA',
+    ];
+
+    /** Names of the order status for rejected numbers, per language ISO code. */
+    const FAILED_STATE_NAMES = [
+        'en' => 'VAT number check failed',
+        'nl' => 'Btw-controle mislukt',
+        'de' => 'USt-IdNr.-Pruefung fehlgeschlagen',
+        'fr' => 'Controle TVA echoue',
+        'es' => 'Control de IVA fallido',
+        'it' => 'Controllo IVA non riuscito',
+    ];
 
     /**
      * Seconds the circuit breaker stays open after a VIES failure. While
@@ -118,6 +156,9 @@ class VatNumber extends TaxManagerModule
         'it' => 'Partite IVA respinte',
     ];
 
+    /** @var bool Re-entrancy guard: a status change by the module fires the history hook again. */
+    protected static $changingState = false;
+
     /** @var array Controllers this module ships. */
     public $controllers = ['cron'];
 
@@ -128,7 +169,7 @@ class VatNumber extends TaxManagerModule
     {
         $this->name = 'vatnumber';
         $this->tab = 'billing_invoicing';
-        $this->version = '2.7.16';
+        $this->version = '2.7.17';
         $this->author = 'thirty bees';
         $this->need_instance = true;
 
@@ -174,10 +215,16 @@ class VatNumber extends TaxManagerModule
                 && $this->registerHook('actionObjectAddressAddBefore')
                 && $this->registerHook('actionObjectAddressUpdateBefore')
                 && $this->registerHook('displayAdminOrderRight')
+                && $this->registerHook('actionValidateOrder')
+                && $this->registerHook('actionOrderHistoryAddAfter')
                 && $this->installTab()
+                && $this->installOrderStates()
                 && Configuration::updateValue('VATNUMBER_MANAGEMENT', 1)
                 && Configuration::updateValue('VATNUMBER_CHECKING', 1)
-                && Configuration::updateValue('VATNUMBER_REQUIRE_VALIDATION', 1)
+                && Configuration::updateValue('VATNUMBER_UNAVAILABLE_MODE', static::MODE_BLOCK)
+                && Configuration::updateValue('VATNUMBER_RELEASE_STATE', 0)
+                && Configuration::updateValue('VATNUMBER_UNPAID_FAILED_STATE', 0)
+                && Configuration::updateValue('VATNUMBER_FAILED_MAIL', 1)
                 && Configuration::updateValue('VATNUMBER_COUNTRY', (int) Configuration::get('PS_COUNTRY_DEFAULT'))
                 && Configuration::updateValue('VATNUMBER_OWN_NUMBER', '')
                 && Configuration::updateValue('VATNUMBER_VERIFY_SINCE', '')
@@ -369,6 +416,385 @@ class VatNumber extends TaxManagerModule
     }
 
     /**
+     * Create the two order statuses of the "exempt and hold" mode unless
+     * they exist. Both count as paid, valid and invoiced, like the paid
+     * status an order comes from: moving between paid statuses never books
+     * a payment twice and never touches stock or sales statistics.
+     *
+     * @return bool
+     * @throws PrestaShopException
+     */
+    public function installOrderStates(): bool
+    {
+        return static::installOrderState('VATNUMBER_OS_HOLD', static::HOLD_STATE_NAMES, '#FF8C00')
+            && static::installOrderState('VATNUMBER_OS_FAILED', static::FAILED_STATE_NAMES, '#DC143C');
+    }
+
+    /**
+     * Create one module order status unless a live one is already stored.
+     *
+     * @param string $configKey Global configuration key holding the status id.
+     * @param array<string,string> $namesByIso Name per language ISO code.
+     * @param string $color
+     *
+     * @return bool
+     * @throws PrestaShopException
+     */
+    protected static function installOrderState(string $configKey, array $namesByIso, string $color): bool
+    {
+        $idState = (int) static::getGlobal($configKey);
+        if ($idState) {
+            $existing = new OrderState($idState);
+            if (Validate::isLoadedObject($existing) && !$existing->deleted) {
+                return true;
+            }
+        }
+        $state = new OrderState();
+        $state->name = static::getTabNames($namesByIso);
+        $state->template = array_fill_keys(array_keys($state->name), '');
+        $state->color = $color;
+        $state->module_name = 'vatnumber';
+        $state->send_email = false;
+        $state->invoice = true;
+        $state->logable = true;
+        $state->paid = true;
+        $state->shipped = false;
+        $state->delivery = false;
+        $state->hidden = false;
+        $state->unremovable = true;
+        $state->pdf_invoice = false;
+        $state->pdf_delivery = false;
+        $state->deleted = false;
+        if (!$state->add()) {
+            throw new PrestaShopException('Could not create the order status stored in '.$configKey);
+        }
+
+        return static::setGlobal($configKey, (int) $state->id);
+    }
+
+    /**
+     * Mark the module's order statuses deleted. Orders that carry them keep
+     * showing their name; the statuses are no longer offered.
+     *
+     * @return bool
+     * @throws PrestaShopException
+     */
+    public function retireOrderStates(): bool
+    {
+        foreach (['VATNUMBER_OS_HOLD', 'VATNUMBER_OS_FAILED'] as $configKey) {
+            $idState = (int) static::getGlobal($configKey);
+            if (!$idState) {
+                continue;
+            }
+            $state = new OrderState($idState);
+            if (Validate::isLoadedObject($state) && !$state->deleted) {
+                $state->deleted = true;
+                if (!$state->update()) {
+                    throw new PrestaShopException('Could not retire order status '.$idState);
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The configured behaviour when VIES cannot answer; see MODE_*.
+     *
+     * @return string
+     * @throws PrestaShopException
+     */
+    public static function getMode(): string
+    {
+        $mode = (string) Configuration::get('VATNUMBER_UNAVAILABLE_MODE');
+
+        return in_array($mode, [static::MODE_BLOCK, static::MODE_TAX, static::MODE_HOLD], true) ? $mode : static::MODE_BLOCK;
+    }
+
+    /**
+     * Start watching an order placed without VAT while its number was not
+     * yet confirmed (hold mode only). The order is put on hold once it is
+     * paid; see hookActionOrderHistoryAddAfter().
+     *
+     * @param array $params Hook parameters, contains 'order'.
+     *
+     * @return void
+     * @throws PrestaShopException
+     */
+    public function hookActionValidateOrder($params)
+    {
+        $order = isset($params['order']) ? $params['order'] : null;
+        if (!$order instanceof Order || static::getMode() !== static::MODE_HOLD) {
+            return;
+        }
+        try {
+            $info = static::getOrderVatInfo($order);
+            if ($info['exempt'] && $info['vat_number'] !== '' && $info['status'] !== VatNumberCheck::STATUS_VALID) {
+                VatNumberOrderHold::create((int) $order->id, $info['vat_number']);
+            }
+        } catch (Exception $e) {
+            // Never break the checkout: the order exists, only the hold is missing.
+            static::log('Order %d could not be watched for its VAT number check: %s', 3, (int) $order->id, $e->getMessage());
+        }
+    }
+
+    /**
+     * React to a new order status of a watched order. Core fires
+     * actionValidateOrder before the first status is written, so the hold
+     * can only be applied here, once the order reaches a paid status.
+     *
+     * - A paid status on a waiting or held order: the paid status is
+     *   remembered and the order moves to "awaiting VAT check" (or is
+     *   released or failed at once when the number is settled already).
+     * - An employee moving a held order on by hand: their decision wins,
+     *   the hold is closed.
+     *
+     * @param array $params Hook parameters, contains 'order_history'.
+     *
+     * @return void
+     * @throws PrestaShopException
+     */
+    public function hookActionOrderHistoryAddAfter($params)
+    {
+        $history = isset($params['order_history']) ? $params['order_history'] : null;
+        if (static::$changingState || !$history instanceof OrderHistory) {
+            return;
+        }
+        $idOrder = (int) $history->id_order;
+        try {
+            $hold = VatNumberOrderHold::find($idOrder);
+            if (!$hold || !in_array($hold['state'], [VatNumberOrderHold::STATE_WAITING, VatNumberOrderHold::STATE_HELD], true)) {
+                return;
+            }
+            $idNewState = (int) $history->id_order_state;
+            if (in_array($idNewState, [(int) static::getGlobal('VATNUMBER_OS_HOLD'), (int) static::getGlobal('VATNUMBER_OS_FAILED')], true)) {
+                return;
+            }
+            if ($hold['state'] === VatNumberOrderHold::STATE_HELD && (int) $history->id_employee) {
+                VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_CLOSED);
+
+                return;
+            }
+            $newState = new OrderState($idNewState);
+            if (!Validate::isLoadedObject($newState) || !$newState->paid || $newState->shipped) {
+                return;
+            }
+            $this->holdPaidOrder(new Order($idOrder), $hold['vat_number'], $idNewState);
+        } catch (Exception $e) {
+            static::log('The VAT hold of order %d could not be applied: %s', 3, $idOrder, $e->getMessage());
+        }
+    }
+
+    /**
+     * A watched order just reached a paid status: hold it, or settle it at
+     * once when VIES has answered in the meantime.
+     *
+     * @param Order $order
+     * @param string $normalizedNumber
+     * @param int $idPaidState The paid status the order just received.
+     *
+     * @return void
+     * @throws PrestaShopException
+     */
+    protected function holdPaidOrder(Order $order, string $normalizedNumber, int $idPaidState): void
+    {
+        $idOrder = (int) $order->id;
+        $status = VatNumberCheck::getStatus($normalizedNumber);
+        if ($status === VatNumberCheck::STATUS_VALID) {
+            VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_RELEASED, $idPaidState);
+
+            return;
+        }
+        if ($status === VatNumberCheck::STATUS_INVALID) {
+            VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_FAILED, $idPaidState);
+            static::changeOrderState($order, (int) static::getGlobal('VATNUMBER_OS_FAILED'));
+            static::log('VIES rejected VAT number %s; order %d was placed without VAT and needs a review.', 3, $normalizedNumber, $idOrder);
+            static::notifyShopOfRejection($order, $normalizedNumber);
+
+            return;
+        }
+        VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_HELD, $idPaidState);
+        static::changeOrderState($order, (int) static::getGlobal('VATNUMBER_OS_HOLD'));
+        static::log('Order %d waits until VIES has confirmed VAT number %s.', 1, $idOrder, $normalizedNumber);
+    }
+
+    /**
+     * Settle the watched orders of a number after its status changed.
+     * Called by VatNumberCheck::recordResult().
+     *
+     * - Confirmed: a held order goes to the release status (setting) or
+     *   back to the paid status it came from; a not yet paid order simply
+     *   continues.
+     * - Rejected: a held order goes to "VAT number check failed"; a not yet
+     *   paid order keeps its status or goes to the configured one; the shop
+     *   is mailed when that setting is on.
+     * - An order that was moved on in the meantime is left alone.
+     *
+     * @param string $normalizedNumber
+     * @param string $status New status, one of the VatNumberCheck::STATUS_* constants.
+     *
+     * @return void
+     * @throws PrestaShopException
+     */
+    public static function resolveHolds(string $normalizedNumber, string $status): void
+    {
+        if ($status !== VatNumberCheck::STATUS_VALID && $status !== VatNumberCheck::STATUS_INVALID) {
+            return;
+        }
+        foreach (VatNumberOrderHold::findOpenOrders($normalizedNumber) as $idOrder) {
+            $hold = VatNumberOrderHold::find($idOrder);
+            $order = new Order($idOrder);
+            if (!$hold || !Validate::isLoadedObject($order)) {
+                VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_CLOSED);
+                continue;
+            }
+            $isHeld = $hold['state'] === VatNumberOrderHold::STATE_HELD;
+            if ($isHeld && (int) $order->getCurrentState() !== (int) static::getGlobal('VATNUMBER_OS_HOLD')) {
+                VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_CLOSED);
+                continue;
+            }
+            $idShop = (int) $order->id_shop;
+            if ($status === VatNumberCheck::STATUS_VALID) {
+                if ($isHeld) {
+                    $target = (int) Configuration::get('VATNUMBER_RELEASE_STATE', null, null, $idShop);
+                    if (!$target || !static::isPaidTargetState($target)) {
+                        $target = $hold['id_order_state_paid'];
+                    }
+                    static::changeOrderState($order, $target);
+                }
+                VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_RELEASED);
+                static::log('VIES confirmed VAT number %s; order %d continues.', 1, $normalizedNumber, $idOrder);
+                continue;
+            }
+            if ($isHeld) {
+                static::changeOrderState($order, (int) static::getGlobal('VATNUMBER_OS_FAILED'));
+            } else {
+                $target = (int) Configuration::get('VATNUMBER_UNPAID_FAILED_STATE', null, null, $idShop);
+                if ($target && static::isUnpaidTargetState($target)) {
+                    static::changeOrderState($order, $target);
+                }
+            }
+            VatNumberOrderHold::setState($idOrder, VatNumberOrderHold::STATE_FAILED);
+            static::log('VIES rejected VAT number %s; order %d was placed without VAT and needs a review.', 3, $normalizedNumber, $idOrder);
+            static::notifyShopOfRejection($order, $normalizedNumber);
+        }
+    }
+
+    /**
+     * Whether a status may receive a released order: paid, not shipped.
+     *
+     * @param int $idState
+     *
+     * @return bool
+     * @throws PrestaShopException
+     */
+    public static function isPaidTargetState(int $idState): bool
+    {
+        $state = new OrderState($idState);
+
+        return Validate::isLoadedObject($state) && !$state->deleted && $state->paid && !$state->shipped;
+    }
+
+    /**
+     * Whether a status may receive a rejected order that is not paid yet:
+     * not paid (a paid status would book a payment that never came) and
+     * not shipped.
+     *
+     * @param int $idState
+     *
+     * @return bool
+     * @throws PrestaShopException
+     */
+    public static function isUnpaidTargetState(int $idState): bool
+    {
+        $state = new OrderState($idState);
+
+        return Validate::isLoadedObject($state) && !$state->deleted && !$state->paid && !$state->shipped;
+    }
+
+    /**
+     * Give an order a new status without mail to the customer. The history
+     * hook fired by this change is ignored by the module itself.
+     *
+     * @param Order $order
+     * @param int $idState
+     *
+     * @return void
+     * @throws PrestaShopException
+     */
+    protected static function changeOrderState(Order $order, int $idState): void
+    {
+        $state = new OrderState($idState);
+        if (!Validate::isLoadedObject($state)) {
+            throw new PrestaShopException('Order status '.$idState.' does not exist');
+        }
+        static::$changingState = true;
+        try {
+            $history = new OrderHistory();
+            $history->id_order = (int) $order->id;
+            $history->id_employee = 0;
+            $history->changeIdOrderState($idState, $order, true);
+            if (!$history->add()) {
+                throw new PrestaShopException('Could not give order '.(int) $order->id.' status '.$idState);
+            }
+        } finally {
+            static::$changingState = false;
+        }
+    }
+
+    /**
+     * Mail the shop that an order was placed without VAT under a number VIES
+     * rejected, when that setting is on. A failed mail is logged; the
+     * rejection itself is already in the log and on the order.
+     *
+     * @param Order $order
+     * @param string $normalizedNumber
+     *
+     * @return void
+     * @throws PrestaShopException
+     */
+    protected static function notifyShopOfRejection(Order $order, string $normalizedNumber): void
+    {
+        $idShop = (int) $order->id_shop;
+        if (!Configuration::get('VATNUMBER_FAILED_MAIL', null, null, $idShop)) {
+            return;
+        }
+        $to = (string) Configuration::get('PS_SHOP_EMAIL', null, null, $idShop);
+        $idLang = (int) Configuration::get('PS_LANG_DEFAULT', null, null, $idShop);
+        $iso = (string) Language::getIsoById($idLang);
+        if (!is_dir(__DIR__.'/mails/'.$iso)) {
+            $idLang = (int) Language::getIdByIso('en');
+        }
+        if ($to === '' || !$idLang) {
+            static::log('No shop e-mail address or language to report the rejected VAT number %s of order %d to.', 2, $normalizedNumber, (int) $order->id);
+
+            return;
+        }
+        $sent = Mail::Send(
+            $idLang,
+            'vatnumber_rejected',
+            sprintf(static::translate('VAT number rejected for order %s'), (string) $order->reference),
+            [
+                '{order_reference}' => (string) $order->reference,
+                '{order_id}'        => (int) $order->id,
+                '{vat_number}'      => $normalizedNumber,
+            ],
+            $to,
+            null,
+            null,
+            null,
+            null,
+            null,
+            __DIR__.'/mails/',
+            false,
+            $idShop
+        );
+        if (!$sent) {
+            static::log('The mail about the rejected VAT number %s of order %d could not be sent.', 3, $normalizedNumber, (int) $order->id);
+        }
+    }
+
+    /**
      * Translate a string from a static context. Tools::displayError() only
      * consults the core error catalogue, so module strings passed through it
      * can never be translated; this helper uses the module catalogue in
@@ -553,11 +979,19 @@ class VatNumber extends TaxManagerModule
         // VATNUMBER_MANAGEMENT; that key is therefore removed last.
         return ($keepTable || $this->executeSqlScript('uninstall'))
                && $this->uninstallTab()
+               && $this->retireOrderStates()
                && Configuration::deleteByName('VATNUMBER_OWN_NUMBER')
                && Configuration::deleteByName('VATNUMBER_CHECKING')
                && Configuration::deleteByName('VATNUMBER_MANUAL')
                && Configuration::deleteByName('VATNUMBER_COUNTRY')
                && Configuration::deleteByName('VATNUMBER_REQUIRE_VALIDATION')
+               && Configuration::deleteByName('VATNUMBER_UNAVAILABLE_MODE')
+               && Configuration::deleteByName('VATNUMBER_RELEASE_STATE')
+               && Configuration::deleteByName('VATNUMBER_UNPAID_FAILED_STATE')
+               && Configuration::deleteByName('VATNUMBER_FAILED_MAIL')
+               && Configuration::deleteByName('VATNUMBER_OS_HOLD')
+               && Configuration::deleteByName('VATNUMBER_OS_FAILED')
+               && Configuration::deleteByName('VATNUMBER_CRON_LAST_SUMMARY')
                && Configuration::deleteByName('VATNUMBER_VERIFY_SINCE')
                && Configuration::deleteByName('VATNUMBER_CHECK_DOMESTIC')
                && Configuration::deleteByName('VATNUMBER_CLEAR_REJECTED')
@@ -755,6 +1189,7 @@ class VatNumber extends TaxManagerModule
             'vatnumber_trader_name'  => $check ? (string) $check->trader_name : '',
             'vatnumber_valid_date'   => $check && $check->valid_date ? (string) $check->valid_date : '',
             'vatnumber_valid_proof'  => $check ? (string) $check->valid_request_id : '',
+            'vatnumber_hold'         => (string) ((VatNumberOrderHold::find((int) $order->id) ?: ['state' => ''])['state']),
             'vatnumber_check_url'    => $this->context->link->getAdminLink('AdminVatNumberRejected', true),
             'vatnumber_id_order'     => (int) $order->id,
         ]);
@@ -1080,10 +1515,11 @@ class VatNumber extends TaxManagerModule
      *   3. When the circuit breaker is open (VIES failed within the last
      *      VIES_BREAKER_SECONDS), no request is attempted at all.
      *   4. Otherwise VIES is asked with the interactive time budget.
-     *   5. When VIES cannot answer, the number is accepted provisionally,
-     *      recorded as 'unverified' and logged. The cron re-checks it later.
-     *      An existing 'valid' record is never downgraded by an outage: the
-     *      last confirmed state and its consultation ID are kept.
+     *   5. When VIES cannot answer, whenViesUnavailable() decides: refused in
+     *      block mode, otherwise accepted provisionally as 'unverified' for
+     *      the cron to re-check. An existing 'valid' record is never
+     *      downgraded by an outage: the last confirmed state and its
+     *      consultation ID are kept.
      *
      * @param string $vatNumber The VAT number, including country code.
      * @param int $idAddress Address the number belongs to, if known.
@@ -1120,22 +1556,18 @@ class VatNumber extends TaxManagerModule
                     return [static::translate('Too many different VAT numbers were entered in a short time. Please try again later.')];
                 }
                 if (!$idCustomer && $recent >= static::ANONYMOUS_RATE_LIMIT) {
-                    // Anonymous flood (registration or guest checkout): the
-                    // number is accepted, but VIES is not asked on its
-                    // behalf; the cron verifies it.
-                    static::log('Too many VAT number checks by visitors who are not logged in; %s was queued for the scheduled task instead of checked live', 2, $normalized);
-                    static::acceptProvisionally(null, $normalized, $countryCode, $idAddress, 0);
+                    // Anonymous flood (registration or guest checkout): VIES
+                    // is not asked on its behalf.
+                    static::log('Too many VAT number checks by visitors who are not logged in; %s was not checked live', 2, $normalized);
 
-                    return [];
+                    return static::whenViesUnavailable(null, $normalized, $countryCode, $idAddress, 0);
                 }
             }
 
             if ((int) static::getGlobal('VATNUMBER_VIES_DOWN_UNTIL') > time()) {
                 // Circuit breaker open: VIES failed very recently, do not
-                // send another request, accept provisionally right away.
-                static::acceptProvisionally($check, $normalized, $countryCode, $idAddress, $idCustomer);
-
-                return [];
+                // send another request.
+                return static::whenViesUnavailable($check, $normalized, $countryCode, $idAddress, $idCustomer);
             }
 
             try {
@@ -1146,19 +1578,17 @@ class VatNumber extends TaxManagerModule
                 if (!$e->isMemberStateProblem()) {
                     static::openBreaker();
                 }
-                static::acceptProvisionally($check, $normalized, $countryCode, $idAddress, $idCustomer);
-                static::log('VIES could not be reached, VAT number %s was accepted provisionally. Reason: %s', 3, $normalized, $e->getMessage());
+                static::log('VIES could not be reached for VAT number %s. Reason: %s', 3, $normalized, $e->getMessage());
 
-                return [];
+                return static::whenViesUnavailable($check, $normalized, $countryCode, $idAddress, $idCustomer);
             } catch (PrestaShopException $e) {
-                // Server misconfiguration (no curl, no soap). Never block
-                // customers over it, but alert the merchant at the highest
-                // severity: checking is effectively disabled until fixed.
+                // Server misconfiguration (no curl, no soap): alert the
+                // merchant at the highest severity, checking is effectively
+                // disabled until fixed.
                 static::openBreaker();
-                static::acceptProvisionally($check, $normalized, $countryCode, $idAddress, $idCustomer);
-                static::log('VAT numbers cannot be checked on this server, %s was accepted provisionally. Fix this server problem: %s', 4, $normalized, $e->getMessage());
+                static::log('VAT numbers cannot be checked on this server (number %s). Fix this server problem: %s', 4, $normalized, $e->getMessage());
 
-                return [];
+                return static::whenViesUnavailable($check, $normalized, $countryCode, $idAddress, $idCustomer);
             }
 
             if ($result['valid']) {
@@ -1177,6 +1607,35 @@ class VatNumber extends TaxManagerModule
 
             return [static::translate('Failed to validate the VAT number. Please try again later.')];
         }
+    }
+
+    /**
+     * VIES could not be asked about a number a customer is saving. In block
+     * mode the number is refused, unless VIES confirmed it before (that
+     * confirmation and its proof stay valid); otherwise it is accepted
+     * provisionally and the cron verifies it later.
+     *
+     * @param VatNumberCheck|null $check Existing record, null when none.
+     * @param string $normalized
+     * @param string $countryCode
+     * @param int $idAddress
+     * @param int $idCustomer
+     *
+     * @return string[] Error messages; empty when the number is accepted.
+     * @throws PrestaShopException
+     */
+    protected static function whenViesUnavailable(?VatNumberCheck $check, string $normalized, string $countryCode, int $idAddress, int $idCustomer): array
+    {
+        if (static::getMode() === static::MODE_BLOCK) {
+            if ($check && $check->status === VatNumberCheck::STATUS_VALID) {
+                return [];
+            }
+
+            return [static::translate('Your VAT number cannot be checked right now. Please try again in a few minutes, or continue without a VAT number.')];
+        }
+        static::acceptProvisionally($check, $normalized, $countryCode, $idAddress, $idCustomer);
+
+        return [];
     }
 
     /**
@@ -1306,6 +1765,16 @@ class VatNumber extends TaxManagerModule
 
         $summary['pending'] = VatNumberCheck::countPending();
         static::setGlobal('VATNUMBER_CRON_LAST_RUN', time());
+        // Kept for the settings page, so the outcome is visible without
+        // reading the cron's JSON answer.
+        static::setGlobal('VATNUMBER_CRON_LAST_SUMMARY', (string) json_encode([
+            'checked'   => $summary['checked'],
+            'confirmed' => $summary['confirmed'],
+            'rejected'  => $summary['rejected'],
+            'malformed' => $summary['malformed'],
+            'pending'   => $summary['pending'],
+            'vies_down' => $summary['vies_down'],
+        ]));
         $summary['message'] = static::describeRun($summary);
 
         return $summary;
@@ -1817,11 +2286,27 @@ class VatNumber extends TaxManagerModule
             return $this->displayError($this->l('The selected country does not exist.'));
         }
 
+        $mode = static::getStringValue('VATNUMBER_UNAVAILABLE_MODE');
+        if (!in_array($mode, [static::MODE_BLOCK, static::MODE_TAX, static::MODE_HOLD], true)) {
+            return $this->displayError($this->l('Choose what happens when VIES does not answer right away.'));
+        }
+        $releaseState = (int) Tools::getValue('VATNUMBER_RELEASE_STATE');
+        if ($releaseState && !static::isPaidTargetState($releaseState)) {
+            return $this->displayError($this->l('The status after a successful check must be a paid status that is not shipped.'));
+        }
+        $unpaidFailedState = (int) Tools::getValue('VATNUMBER_UNPAID_FAILED_STATE');
+        if ($unpaidFailedState && !static::isUnpaidTargetState($unpaidFailedState)) {
+            return $this->displayError($this->l('The status for a rejection before payment must be a status that is neither paid nor shipped.'));
+        }
+
         $previousSince = trim((string) Configuration::get('VATNUMBER_VERIFY_SINCE'));
         $updates = [
             'VATNUMBER_COUNTRY'            => $idCountry,
             'VATNUMBER_CHECKING'           => (int) (bool) Tools::getValue('VATNUMBER_CHECKING'),
-            'VATNUMBER_REQUIRE_VALIDATION' => (int) (bool) Tools::getValue('VATNUMBER_REQUIRE_VALIDATION'),
+            'VATNUMBER_UNAVAILABLE_MODE'   => $mode,
+            'VATNUMBER_RELEASE_STATE'      => $releaseState,
+            'VATNUMBER_UNPAID_FAILED_STATE' => $unpaidFailedState,
+            'VATNUMBER_FAILED_MAIL'        => (int) (bool) Tools::getValue('VATNUMBER_FAILED_MAIL'),
             'VATNUMBER_CHECK_DOMESTIC'     => (int) (bool) Tools::getValue('VATNUMBER_CHECK_DOMESTIC'),
             'VATNUMBER_CLEAR_REJECTED'     => (int) (bool) Tools::getValue('VATNUMBER_CLEAR_REJECTED'),
             'VATNUMBER_OWN_NUMBER'         => $ownNumber,
@@ -1885,8 +2370,22 @@ class VatNumber extends TaxManagerModule
         } else {
             $html .= '<p>'.sprintf($this->l('Last verification run: %s'), Tools::safeOutput(date('Y-m-d H:i:s', $lastRun))).'</p>';
         }
-        if (!Configuration::get('VATNUMBER_REQUIRE_VALIDATION')) {
-            $html .= '<div class="alert alert-info">'.$this->l('Strict mode is off: numbers still awaiting verification already receive the exemption. Switch it on to charge VAT until VIES has confirmed a number.').'</div>';
+        $summary = json_decode((string) static::getGlobal('VATNUMBER_CRON_LAST_SUMMARY'), true);
+        if (is_array($summary) && isset($summary['checked'], $summary['confirmed'], $summary['rejected'], $summary['malformed'], $summary['pending'])) {
+            $html .= '<p>'.sprintf(
+                $this->l('Result of that run: %1$d checked at VIES, %2$d confirmed, %3$d rejected, %4$d with an impossible format; %5$d still waiting.'),
+                (int) $summary['checked'],
+                (int) $summary['confirmed'],
+                (int) $summary['rejected'],
+                (int) $summary['malformed'],
+                (int) $summary['pending']
+            ).'</p>';
+            if (!empty($summary['vies_down'])) {
+                $html .= '<p>'.$this->l('VIES could not be reached during that run; the remaining numbers are checked in the next run.').'</p>';
+            }
+        }
+        if (static::getMode() === static::MODE_HOLD) {
+            $html .= '<div class="alert alert-info">'.sprintf($this->l('Exempt and hold is on: orders placed without VAT wait in the status "Awaiting VAT number check" until VIES has confirmed the number. Orders waiting now: %d.'), VatNumberOrderHold::countHeld()).'</div>';
         }
         if ($token === '') {
             $html .= '<div class="alert alert-danger">'.$this->l('No cron token is stored; the cron URL would be refused. Reset the module to generate one.').'</div>';
@@ -1915,6 +2414,32 @@ class VatNumber extends TaxManagerModule
             ['id' => 'active_on', 'value' => 1],
             ['id' => 'active_off', 'value' => 0],
         ];
+    }
+
+    /**
+     * Order statuses for the hold settings: paid ones for the release, not
+     * paid ones for rejections before payment (see isPaidTargetState() and
+     * isUnpaidTargetState()), never shipped ones and never the module's own.
+     *
+     * @param bool $paid
+     * @param string $firstLabel Label of the "no status change" choice (value 0).
+     *
+     * @return array<int, array{id: int, name: string}>
+     * @throws PrestaShopException
+     */
+    protected function getOrderStateOptions(bool $paid, string $firstLabel): array
+    {
+        $own = [(int) static::getGlobal('VATNUMBER_OS_HOLD'), (int) static::getGlobal('VATNUMBER_OS_FAILED')];
+        $options = [['id' => 0, 'name' => $firstLabel]];
+        foreach (OrderState::getOrderStates((int) $this->context->language->id) as $state) {
+            $idState = (int) $state['id_order_state'];
+            if (in_array($idState, $own, true) || !empty($state['shipped']) || (bool) $state['paid'] !== $paid) {
+                continue;
+            }
+            $options[] = ['id' => $idState, 'name' => (string) $state['name']];
+        }
+
+        return $options;
     }
 
     /**
@@ -1967,16 +2492,53 @@ class VatNumber extends TaxManagerModule
                         'name'      => 'VATNUMBER_CHECKING',
                         'hint'      => $this->l('Asks VIES, the EU database, whether a VAT number really exists. Keep this on; switch it off only while testing.'),
                         'is_bool'   => true,
-                        'desc'      => $this->l('This uses VIES, the official web service of the European Community. Confirmed numbers are cached locally, so repeated checks need no network access. On web service outages (they have been seen quite frequently), VAT numbers get accepted provisionally to not disrupt the customer, and get re-checked automatically by the scheduled task below. Such events get logged; if you also want to receive email on such events, set \'Minimum severity level\' in Advanced Parameters -> Logs to 3 or lower.'),
+                        'desc'      => $this->l('This uses VIES, the official web service of the European Community. Confirmed numbers are cached locally, so repeated checks need no network access. What happens during a VIES outage is set below. Outages and rejections are logged; if you also want to receive email on such events, set \'Minimum severity level\' in Advanced Parameters -> Logs to 3 or lower.'),
                         'values'    => $this->getSwitchValues(),
                     ],
                     [
+                        'type'      => 'select',
+                        'label'     => $this->l('When VIES does not answer right away'),
+                        'name'      => 'VATNUMBER_UNAVAILABLE_MODE',
+                        'hint'      => $this->l('Decides what a customer gets when VIES is down or busy at the moment the VAT number is saved. Block is the safest: every order without VAT then has a number VIES confirmed.'),
+                        'desc'      => $this->l('Block: the number cannot be saved until VIES answers; the customer can try again later or order with VAT. Charge VAT: the number is saved, the customer pays VAT until VIES confirms it, refund it afterwards if you like. Exempt and hold: the customer pays no VAT; once paid, the order waits in the status "Awaiting VAT number check" until VIES confirms the number. Numbers that VIES rejected never get the exemption.'),
+                        'options'   => [
+                            'query' => [
+                                ['id' => static::MODE_BLOCK, 'name' => $this->l('Block: refuse the number until VIES answers')],
+                                ['id' => static::MODE_TAX, 'name' => $this->l('Charge VAT until VIES has confirmed the number')],
+                                ['id' => static::MODE_HOLD, 'name' => $this->l('Exempt right away and hold the paid order until VIES has confirmed the number')],
+                            ],
+                            'id'    => 'id',
+                            'name'  => 'name',
+                        ],
+                    ],
+                    [
+                        'type'      => 'select',
+                        'label'     => $this->l('Status after a successful check'),
+                        'name'      => 'VATNUMBER_RELEASE_STATE',
+                        'hint'      => $this->l('Only for "Exempt and hold": the status a held order gets once VIES has confirmed its number.'),
+                        'options'   => [
+                            'query' => $this->getOrderStateOptions(true, $this->l('Back to the paid status the order came from')),
+                            'id'    => 'id',
+                            'name'  => 'name',
+                        ],
+                    ],
+                    [
+                        'type'      => 'select',
+                        'label'     => $this->l('Rejected before payment'),
+                        'name'      => 'VATNUMBER_UNPAID_FAILED_STATE',
+                        'hint'      => $this->l('Only for "Exempt and hold": what happens to an order that is not paid yet (for example awaiting a bank transfer) when VIES rejects its number. Paid orders always go to "VAT number check failed".'),
+                        'options'   => [
+                            'query' => $this->getOrderStateOptions(false, $this->l('Keep the current status')),
+                            'id'    => 'id',
+                            'name'  => 'name',
+                        ],
+                    ],
+                    [
                         'type'      => 'switch',
-                        'label'     => $this->l('Exempt only after successful check'),
-                        'name'      => 'VATNUMBER_REQUIRE_VALIDATION',
-                        'hint'      => $this->l('When on, a customer pays VAT until VIES has confirmed the number. Turn it off to give the exemption right away and verify the number afterwards.'),
+                        'label'     => $this->l('Mail the shop about rejected orders'),
+                        'name'      => 'VATNUMBER_FAILED_MAIL',
+                        'hint'      => $this->l('Only for "Exempt and hold": sends a mail to the shop e-mail address when VIES rejects the number of an order that was placed without VAT.'),
                         'is_bool'   => true,
-                        'desc'      => $this->l('Enabled (default): customers keep paying VAT until VIES has confirmed their number. Disabled: customers get the VAT exemption immediately, even while their number is still awaiting verification. Enabled is safer for you, disabled is friendlier for the customer. Only relevant when automatic checking is enabled. Numbers that VIES rejected never get the exemption.'),
                         'values'    => $this->getSwitchValues(),
                     ],
                     [
@@ -2104,7 +2666,10 @@ class VatNumber extends TaxManagerModule
         return [
             'VATNUMBER_COUNTRY' => (int) Tools::getValue('VATNUMBER_COUNTRY', Configuration::get('VATNUMBER_COUNTRY')),
             'VATNUMBER_CHECKING' => (int) Tools::getValue('VATNUMBER_CHECKING', Configuration::get('VATNUMBER_CHECKING')),
-            'VATNUMBER_REQUIRE_VALIDATION' => (int) Tools::getValue('VATNUMBER_REQUIRE_VALIDATION', Configuration::get('VATNUMBER_REQUIRE_VALIDATION')),
+            'VATNUMBER_UNAVAILABLE_MODE' => static::getStringValue('VATNUMBER_UNAVAILABLE_MODE', static::getMode()),
+            'VATNUMBER_RELEASE_STATE' => (int) Tools::getValue('VATNUMBER_RELEASE_STATE', Configuration::get('VATNUMBER_RELEASE_STATE')),
+            'VATNUMBER_UNPAID_FAILED_STATE' => (int) Tools::getValue('VATNUMBER_UNPAID_FAILED_STATE', Configuration::get('VATNUMBER_UNPAID_FAILED_STATE')),
+            'VATNUMBER_FAILED_MAIL' => (int) Tools::getValue('VATNUMBER_FAILED_MAIL', Configuration::get('VATNUMBER_FAILED_MAIL')),
             'VATNUMBER_CHECK_DOMESTIC' => (int) Tools::getValue('VATNUMBER_CHECK_DOMESTIC', Configuration::get('VATNUMBER_CHECK_DOMESTIC')),
             'VATNUMBER_CLEAR_REJECTED' => (int) Tools::getValue('VATNUMBER_CLEAR_REJECTED', Configuration::get('VATNUMBER_CLEAR_REJECTED')),
             'VATNUMBER_OWN_NUMBER' => static::getStringValue('VATNUMBER_OWN_NUMBER', (string) Configuration::get('VATNUMBER_OWN_NUMBER')),

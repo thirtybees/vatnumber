@@ -295,10 +295,11 @@ class VatNumberCheck extends ObjectModel
     }
 
     /**
-     * Tell other modules that the status of a number changed, through the
-     * hook actionVatNumberStatusUpdate. tborderflags uses it to re-evaluate
-     * the open orders that carry the number. A failing listener is logged
-     * and never undoes or blocks the stored result.
+     * Act on a changed status: settle the orders the module holds for this
+     * number, then tell other modules through the hook
+     * actionVatNumberStatusUpdate (tborderflags uses it to re-evaluate the
+     * open orders that carry the number). A failure in either is logged and
+     * never undoes or blocks the stored result.
      *
      * Hook parameters: vat_number (normalized), old_status (null for a new
      * number), new_status, source; statuses are the STATUS_* constants.
@@ -313,6 +314,11 @@ class VatNumberCheck extends ObjectModel
      */
     protected static function announceStatusChange(string $normalizedNumber, ?string $oldStatus, string $newStatus, string $source): void
     {
+        try {
+            VatNumber::resolveHolds($normalizedNumber, $newStatus);
+        } catch (Exception $e) {
+            VatNumber::log('The orders held for VAT number %s could not be settled: %s', 3, $normalizedNumber, $e->getMessage());
+        }
         try {
             Hook::exec('actionVatNumberStatusUpdate', [
                 'vat_number' => $normalizedNumber,

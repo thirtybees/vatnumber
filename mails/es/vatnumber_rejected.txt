@@ -1,0 +1,8 @@
+{shop_name}
+
+Numero de IVA rechazado
+
+VIES ha rechazado el numero de IVA {vat_number}.
+El pedido {order_reference} (id {order_id}) se realizo sin IVA con este numero.
+
+Revise el pedido: pida al cliente el numero correcto y refacture el IVA si es necesario.

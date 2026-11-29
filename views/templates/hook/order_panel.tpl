@@ -52,6 +52,13 @@
         {else}
             <p>{l s='This number has never been checked against VIES.' mod='vatnumber'}</p>
         {/if}
+        {if $vatnumber_hold == 'held'}
+            <div class="alert alert-warning">{l s='This order is on hold until VIES has confirmed the number. Do not ship it yet; it continues automatically once the number is confirmed.' mod='vatnumber'}</div>
+        {elseif $vatnumber_hold == 'waiting'}
+            <div class="alert alert-info">{l s='This order is placed without VAT while the number is not confirmed yet. Once paid, it waits in the status "Awaiting VAT number check" until VIES has confirmed the number.' mod='vatnumber'}</div>
+        {elseif $vatnumber_hold == 'failed'}
+            <div class="alert alert-danger">{l s='VIES rejected the number of this order after it was placed without VAT. Contact the customer and re-invoice the VAT if needed.' mod='vatnumber'}</div>
+        {/if}
         <p>
             <button type="button" class="btn btn-default" id="vatnumber-check-now"
                     data-url="{$vatnumber_check_url|escape:'html':'UTF-8'}"

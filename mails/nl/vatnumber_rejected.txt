@@ -1,0 +1,8 @@
+{shop_name}
+
+Btw-nummer afgekeurd
+
+VIES heeft het btw-nummer {vat_number} afgekeurd.
+Bestelling {order_reference} (id {order_id}) is onder dit nummer zonder btw geplaatst.
+
+Kijk de bestelling na: vraag de klant om het juiste nummer en factureer zo nodig alsnog btw.

@@ -1,0 +1,8 @@
+{shop_name}
+
+USt-IdNr. abgelehnt
+
+VIES hat die USt-IdNr. {vat_number} abgelehnt.
+Die Bestellung {order_reference} (ID {order_id}) wurde unter dieser Nummer ohne MwSt. aufgegeben.
+
+Bitte pruefen Sie die Bestellung: fragen Sie den Kunden nach der richtigen Nummer und berechnen Sie die MwSt. bei Bedarf nach.

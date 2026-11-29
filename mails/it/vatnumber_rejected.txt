@@ -1,0 +1,8 @@
+{shop_name}
+
+Partita IVA respinta
+
+VIES ha respinto la partita IVA {vat_number}.
+L'ordine {order_reference} (id {order_id}) e stato effettuato senza IVA con questo numero.
+
+Controllate l'ordine: chiedete al cliente il numero corretto e rifatturate l'IVA se necessario.

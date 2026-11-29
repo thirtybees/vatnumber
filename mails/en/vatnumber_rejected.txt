@@ -1,0 +1,8 @@
+{shop_name}
+
+VAT number rejected
+
+VIES rejected the VAT number {vat_number}.
+Order {order_reference} (id {order_id}) was placed without VAT under this number.
+
+Please review the order: contact the customer for the correct number and re-invoice the VAT if needed.

@@ -44,9 +44,9 @@
                 <td>{l s='On' mod='vatnumber'}</td>
             </tr>
             <tr>
-                <td>{l s='Exempt only after successful check' mod='vatnumber'}</td>
-                <td>{l s='Customers keep paying VAT until VIES has confirmed their number.' mod='vatnumber'}</td>
-                <td>{l s='On is safer for you, off is friendlier for the customer' mod='vatnumber'}</td>
+                <td>{l s='When VIES does not answer right away' mod='vatnumber'}</td>
+                <td>{l s='Block: the number is refused until VIES answers. Charge VAT: the customer pays VAT until VIES confirms. Exempt and hold: no VAT, the paid order waits in "Awaiting VAT number check" until VIES confirms.' mod='vatnumber'}</td>
+                <td>{l s='Block when goods leave at once (downloads); exempt and hold when you check orders before shipping' mod='vatnumber'}</td>
             </tr>
             <tr>
                 <td>{l s='Also check numbers from your own country' mod='vatnumber'}</td>
@@ -76,7 +76,8 @@
 <div class="panel">
     <h3><i class="icon icon-warning"></i> {l s='When VIES is down' mod='vatnumber'}</h3>
     <ul>
-        <li>{l s='The number is accepted provisionally (its format was already checked) and marked as awaiting verification. The customer is never blocked.' mod='vatnumber'}</li>
+        <li>{l s='What the customer gets depends on the setting "When VIES does not answer right away": with Block the number cannot be saved until VIES answers; otherwise it is accepted provisionally (its format was already checked) and marked as awaiting verification.' mod='vatnumber'}</li>
+        <li>{l s='With "Exempt and hold", a paid order with such a number moves to "Awaiting VAT number check". Once VIES confirms the number, it continues automatically; when VIES rejects it, the order moves to "VAT number check failed" and the shop gets a mail.' mod='vatnumber'}</li>
         <li>{l s='For 5 minutes no new VIES requests are sent, so your server IP does not get rate limited.' mod='vatnumber'}</li>
         <li>{l s='When VIES or the database of one country is busy (too many requests at the same time), the module waits two seconds and asks once more. A busy country is skipped by the scheduled task until the next run; the other countries are checked as usual.' mod='vatnumber'}</li>
         <li>{l s='The scheduled task re-checks the number later. If VIES then rejects it, you get a log entry and the exemption stops for future orders; orders already placed must be reviewed and re-invoiced with VAT yourself.' mod='vatnumber'}</li>
@@ -132,7 +133,7 @@
         <li>{l s='Uninstalling the module deletes the check results table, including the consultation IDs. Make a database backup first.' mod='vatnumber'}</li>
         <li>{l s='The checkbox based exemption without a VAT number of older versions has been removed; the VAT number is the only route to an exemption.' mod='vatnumber'}</li>
         <li>{l s='Keep "Company" in the address format of EU countries (Localization > Countries): a VAT number without a company name is refused. If the field is missing, the company name of the customer account is used instead.' mod='vatnumber'}</li>
-        <li>{l s='With "Exempt only after successful check" on, a customer whose number could not be confirmed yet pays VAT on that order without being told why. Mention it in your terms, or refund the VAT once the number is confirmed.' mod='vatnumber'}</li>
+        <li>{l s='With "Charge VAT until VIES has confirmed the number", a customer whose number could not be confirmed yet pays VAT on that order without being told why. Mention it in your terms, or refund the VAT once the number is confirmed.' mod='vatnumber'}</li>
         <li>{l s='A customer who enters more than a handful of different VAT numbers within an hour is asked to try again later; that is a script, not a typo.' mod='vatnumber'}</li>
     </ul>
 </div>

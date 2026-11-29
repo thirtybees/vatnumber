@@ -1,0 +1,8 @@
+{shop_name}
+
+Numero de TVA rejete
+
+VIES a rejete le numero de TVA {vat_number}.
+La commande {order_reference} (id {order_id}) a ete passee sans TVA sous ce numero.
+
+Veuillez verifier la commande : demandez au client le bon numero et refacturez la TVA si necessaire.

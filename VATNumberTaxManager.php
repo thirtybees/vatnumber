@@ -74,10 +74,11 @@ class VATNumberTaxManager implements TaxManagerInterface
             if ($status === null) {
                 return false;
             }
-            // Strict mode: only VIES confirmed numbers are exempt. Numbers
-            // still awaiting verification keep paying VAT until the cron
-            // confirms them.
-            if (Configuration::get('VATNUMBER_REQUIRE_VALIDATION')) {
+            // Only the "exempt and hold" mode exempts numbers that still
+            // await verification (and holds the paid order until they are
+            // confirmed); in the other modes only VIES confirmed numbers
+            // are exempt.
+            if (VatNumber::getMode() !== VatNumber::MODE_HOLD) {
                 return $status === VatNumberCheck::STATUS_VALID;
             }
         }
