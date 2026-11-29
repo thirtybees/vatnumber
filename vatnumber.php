@@ -169,7 +169,7 @@ class VatNumber extends TaxManagerModule
     {
         $this->name = 'vatnumber';
         $this->tab = 'billing_invoicing';
-        $this->version = '2.7.17';
+        $this->version = '2.7.18';
         $this->author = 'thirty bees';
         $this->need_instance = true;
 
@@ -2746,22 +2746,32 @@ class VatNumber extends TaxManagerModule
     /**
      * Check the VAT number of an order's invoice address at VIES right now,
      * for the popup on the order page. The number is read from the order,
-     * never taken from the request.
+     * never taken from the request. When the answer settles a held order
+     * (released or failed), the popup says so and the page reloads on close,
+     * so the status history is never stale.
      *
      * @param int $idOrder
      *
-     * @return array{state: string, message: string, trader_name: string, trader_address: string, request_id: string, note: string, cleared: int, badge: array{class: string, label: string}}
+     * @return array{state: string, message: string, trader_name: string, trader_address: string, request_id: string, note: string, cleared: int, badge: array{class: string, label: string}, order_state_changed: bool, order_note: string}
      * @throws PrestaShopException
      */
     public function checkOrderNumberNow(int $idOrder): array
     {
-        $info = static::getOrderVatInfo(new Order($idOrder));
+        $order = new Order($idOrder);
+        $stateBefore = (int) $order->current_state;
+        $info = static::getOrderVatInfo($order);
         if ($info['vat_number'] === '') {
             $result = $this->checkResult('error', $this->l('This order has no VAT number to check.'));
         } else {
             $result = $this->checkNumberNow($info['vat_number']);
         }
         $result['badge'] = static::badgeFor($info['vat_number'] === '' ? null : VatNumberCheck::getStatus($info['vat_number']));
+        // ObjectModel::update() clears the object cache, so a fresh load
+        // sees a status that resolveHolds() wrote during the check.
+        $result['order_state_changed'] = (int) (new Order($idOrder))->current_state !== $stateBefore;
+        $result['order_note'] = $result['order_state_changed']
+            ? $this->l('This check changed the status of this order. The page reloads when you close this window.')
+            : '';
 
         return $result;
     }

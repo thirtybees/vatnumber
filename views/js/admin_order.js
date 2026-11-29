@@ -56,6 +56,13 @@ $(function () {
     if (result.request_id) {
       $body.append($('<p>').text($button.data('textProof') + ' ' + result.request_id));
     }
+    if (result.order_state_changed) {
+      // The server sends a translated message that is already HTML escaped.
+      $body.append($('<div class="alert alert-info">').html(result.order_note));
+      $modal.one('hidden.bs.modal', function () {
+        window.location.reload();
+      });
+    }
     if (result.badge) {
       $('#vatnumber-order-panel .vatnumber-badge').empty().append(
         $('<span class="label">').addClass(result.badge['class']).text(result.badge.label)
