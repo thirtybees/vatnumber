@@ -169,7 +169,7 @@ class VatNumber extends TaxManagerModule
     {
         $this->name = 'vatnumber';
         $this->tab = 'billing_invoicing';
-        $this->version = '2.7.18';
+        $this->version = '2.7.19';
         $this->author = 'thirty bees';
         $this->need_instance = true;
 
@@ -2833,13 +2833,54 @@ class VatNumber extends TaxManagerModule
             } else {
                 $message = sprintf($this->l('VIES could not be reached (%s). Try again later.'), Tools::safeOutput($e->getMessage()));
             }
+            $result = $this->checkResult('unavailable', $message);
+            $result['note'] = $this->queueAfterOutage($normalized, $prefix);
 
-            return $this->checkResult('unavailable', $message);
+            return $result;
         } catch (Exception $e) {
             static::log('The manual check of %s failed: %s', 3, $normalized, $e->getMessage());
 
             return $this->checkResult('error', sprintf($this->l('VAT number check failed: %s'), Tools::safeOutput($e->getMessage())));
         }
+    }
+
+    /**
+     * After VIES could not answer a manual check, tell the employee what
+     * happens next. A number that was never checked goes into the
+     * verification queue, so the scheduled task asks VIES again by itself
+     * (the same row the task would create from the address on its next run).
+     * A number that already has a status keeps it: an outage says nothing
+     * about the number.
+     *
+     * @param string $normalized Normalized number including prefix.
+     * @param string $prefix VIES country code.
+     *
+     * @return string Translated, HTML escaped note.
+     * @throws PrestaShopException
+     */
+    protected function queueAfterOutage(string $normalized, string $prefix): string
+    {
+        $status = VatNumberCheck::getStatus($normalized);
+        if ($status === null) {
+            $linked = VatNumberCheck::findPrimaryAddress($normalized);
+            VatNumberCheck::recordResult(
+                $normalized,
+                $prefix,
+                VatNumberCheck::STATUS_UNVERIFIED,
+                VatNumberCheck::SOURCE_FORMAT,
+                '',
+                '',
+                '',
+                $linked ? (int) $linked['id_address'] : 0,
+                $linked ? (int) $linked['id_customer'] : 0
+            );
+            $status = VatNumberCheck::STATUS_UNVERIFIED;
+        }
+        if ($status === VatNumberCheck::STATUS_UNVERIFIED) {
+            return $this->l('You do not need to try again yourself: the number is waiting for verification and the scheduled task checks it automatically as soon as VIES answers again.');
+        }
+
+        return $this->l('The number keeps the status it already had; this outage changes nothing about it.');
     }
 
     /**
