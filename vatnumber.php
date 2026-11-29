@@ -2834,9 +2834,9 @@ class VatNumber extends TaxManagerModule
                     ? sprintf($this->l('The VAT database of %s is busy right now (too many requests at the same time). Wait a minute and try again.'), $country)
                     : $this->l('VIES is busy right now (too many requests at the same time). Wait a minute and try again.');
             } elseif ($e->isMemberStateProblem()) {
-                $message = sprintf($this->l('The VAT database of %s is temporarily unavailable. Try again later.'), $country);
+                $message = sprintf($this->l('The VAT database of %s is temporarily unavailable.'), $country);
             } else {
-                $message = sprintf($this->l('VIES could not be reached (%s). Try again later.'), Tools::safeOutput($e->getMessage()));
+                $message = sprintf($this->l('VIES could not be reached (%s).'), Tools::safeOutput($e->getMessage()));
             }
             $result = $this->checkResult('unavailable', $message);
             $result['note'] = $this->queueAfterOutage($normalized, $prefix);
