@@ -2737,7 +2737,12 @@ class VatNumber extends TaxManagerModule
 
                 return $ret;
             case 'unavailable':
-                return '<div class="alert alert-warning">'.$message.'</div>';
+                $ret = '<div class="alert alert-warning">'.$message.'</div>';
+                if ($result['note'] !== '') {
+                    $ret .= '<div class="alert alert-info">'.$result['note'].'</div>';
+                }
+
+                return $ret;
             default:
                 return '<div class="alert alert-danger">'.$message.'</div>';
         }
