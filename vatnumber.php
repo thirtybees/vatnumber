@@ -2882,7 +2882,7 @@ class VatNumber extends TaxManagerModule
             $status = VatNumberCheck::STATUS_UNVERIFIED;
         }
         if ($status === VatNumberCheck::STATUS_UNVERIFIED) {
-            return $this->l('You do not need to try again yourself: the number is waiting for verification and the scheduled task checks it automatically as soon as VIES answers again.');
+            return $this->l('You can try again later, but you do not have to: the number is waiting for verification and the scheduled task checks it automatically as soon as VIES answers again.');
         }
 
         return $this->l('The number keeps the status it already had; this outage changes nothing about it.');
