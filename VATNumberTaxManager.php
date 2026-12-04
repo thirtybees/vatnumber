@@ -88,7 +88,6 @@ class VATNumberTaxManager implements TaxManagerInterface
 
     /**
      * @return TaxCalculator
-     * @throws PrestaShopException
      */
     public function getTaxCalculator()
     {

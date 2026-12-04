@@ -310,57 +310,6 @@ class VatNumber extends TaxManagerModule
         if (!$tab->id) {
             return false;
         }
-
-        return static::copyTabAccess((int) $tab->id, 'AdminOrders');
-    }
-
-    /**
-     * Give every profile the rights it has on another admin page (for
-     * example Orders) on one of the module's pages. Rights a profile already
-     * has on the module page are never lowered.
-     *
-     * @param int $idTab Module tab to grant rights on.
-     * @param string $fromClassName Admin controller whose rights are copied.
-     *
-     * @return bool
-     * @throws PrestaShopException
-     */
-    public static function copyTabAccess(int $idTab, string $fromClassName): bool
-    {
-        $idFrom = (int) Tab::getIdFromClassName($fromClassName);
-        if (!$idFrom || !$idTab) {
-            return false;
-        }
-        $db = Db::getInstance();
-        $source = $db->executeS('SELECT `id_profile`, `view`, `add`, `edit`, `delete` FROM `'._DB_PREFIX_.'access` WHERE `id_tab` = '.$idFrom);
-        $current = $db->executeS('SELECT `id_profile`, `view`, `add`, `edit`, `delete` FROM `'._DB_PREFIX_.'access` WHERE `id_tab` = '.$idTab);
-        if ($source === false || $current === false) {
-            throw new PrestaShopException('Failed to read access rights: '.$db->getMsgError());
-        }
-        $existing = [];
-        foreach ($current as $row) {
-            $existing[(int) $row['id_profile']] = $row;
-        }
-        $rows = [];
-        foreach ($source as $row) {
-            $idProfile = (int) $row['id_profile'];
-            $old = isset($existing[$idProfile]) ? $existing[$idProfile] : ['view' => 0, 'add' => 0, 'edit' => 0, 'delete' => 0];
-            $rows[] = [
-                'id_profile' => $idProfile,
-                'id_tab'     => $idTab,
-                'view'       => max((int) $row['view'], (int) $old['view']),
-                'add'        => max((int) $row['add'], (int) $old['add']),
-                'edit'       => max((int) $row['edit'], (int) $old['edit']),
-                'delete'     => max((int) $row['delete'], (int) $old['delete']),
-            ];
-        }
-        if (!$rows) {
-            return true;
-        }
-        if (!$db->insert('access', $rows, false, true, Db::REPLACE)) {
-            throw new PrestaShopException('Failed to grant access rights on tab '.$idTab.': '.$db->getMsgError());
-        }
-
         return true;
     }
 
@@ -408,7 +357,7 @@ class VatNumber extends TaxManagerModule
             $idTab = (int) Tab::getIdFromClassName($className);
             if ($idTab) {
                 $tab = new Tab($idTab);
-                $ok = (bool) $tab->delete() && $ok;
+                $ok = $tab->delete() && $ok;
             }
         }
 
@@ -523,7 +472,7 @@ class VatNumber extends TaxManagerModule
      */
     public function hookActionValidateOrder($params)
     {
-        $order = isset($params['order']) ? $params['order'] : null;
+        $order = $params['order'] ?? null;
         if (!$order instanceof Order || static::getMode() !== static::MODE_HOLD) {
             return;
         }
@@ -556,7 +505,7 @@ class VatNumber extends TaxManagerModule
      */
     public function hookActionOrderHistoryAddAfter($params)
     {
-        $history = isset($params['order_history']) ? $params['order_history'] : null;
+        $history = $params['order_history'] ?? null;
         if (static::$changingState || !$history instanceof OrderHistory) {
             return;
         }
@@ -1138,7 +1087,7 @@ class VatNumber extends TaxManagerModule
      */
     public function hookDisplayAdminOrderRight($params)
     {
-        $idOrder = (int) (isset($params['id_order']) ? $params['id_order'] : 0);
+        $idOrder = (int) ($params['id_order'] ?? 0);
         try {
             $order = new Order($idOrder);
             if (!Validate::isLoadedObject($order)) {

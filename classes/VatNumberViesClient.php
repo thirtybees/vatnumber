@@ -207,7 +207,7 @@ class VatNumberViesClient
         $errorCode = static::extractErrorCode($data);
         if ($errorCode !== '' && $errorCode !== 'VALID') {
             if (in_array($errorCode, static::$hardRejectCodes, true)) {
-                return static::rejection(isset($data['requestIdentifier']) ? $data['requestIdentifier'] : '');
+                return static::rejection($data['requestIdentifier'] ?? '');
             }
             if ($errorCode === 'INVALID_REQUESTER_INFO' && $requester) {
                 // Our own number was not accepted as requester (for example
@@ -231,9 +231,9 @@ class VatNumberViesClient
 
         return [
             'valid'             => !empty($data['isValid']) || !empty($data['valid']),
-            'requestIdentifier' => static::cleanRequestId(isset($data['requestIdentifier']) ? $data['requestIdentifier'] : ''),
-            'name'              => static::cleanTraderString(isset($data['name']) ? $data['name'] : ''),
-            'address'           => static::cleanTraderString(isset($data['address']) ? $data['address'] : ''),
+            'requestIdentifier' => static::cleanRequestId($data['requestIdentifier'] ?? ''),
+            'name'              => static::cleanTraderString($data['name'] ?? ''),
+            'address'           => static::cleanTraderString($data['address'] ?? ''),
         ];
     }
 
@@ -251,6 +251,7 @@ class VatNumberViesClient
      * @return array{valid: bool, requestIdentifier: string, name: string, address: string}
      *
      * @throws VatNumberViesUnavailableException when the SOAP interface cannot answer.
+     * @noinspection PhpUndefinedMethodInspection
      */
     protected static function checkVatSoap(string $countryCode, string $number, ?array $requester = null): array
     {
@@ -303,12 +304,12 @@ class VatNumberViesClient
 
         // checkVat answers with name/address, checkVatApprox with
         // traderName/traderAddress plus requestIdentifier.
-        $name = isset($response->traderName) ? $response->traderName : (isset($response->name) ? $response->name : '');
-        $address = isset($response->traderAddress) ? $response->traderAddress : (isset($response->address) ? $response->address : '');
+        $name = $response->traderName ?? ($response->name ?? '');
+        $address = $response->traderAddress ?? ($response->address ?? '');
 
         return [
             'valid'             => !empty($response->valid),
-            'requestIdentifier' => static::cleanRequestId(isset($response->requestIdentifier) ? $response->requestIdentifier : ''),
+            'requestIdentifier' => static::cleanRequestId($response->requestIdentifier ?? ''),
             'name'              => static::cleanTraderString($name),
             'address'           => static::cleanTraderString($address),
         ];
@@ -335,7 +336,7 @@ class VatNumberViesClient
     /**
      * Error code of a REST response body, uppercased.
      *
-     * @param array<mixed> $data Decoded VIES response body.
+     * @param array $data Decoded VIES response body.
      *
      * @return string Error code, empty string when none present.
      */

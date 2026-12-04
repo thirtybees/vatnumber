@@ -264,16 +264,7 @@ class VatNumberCheck extends ObjectModel
         }
         static::applyResult($check, $countryCode, $status, $source, $requestId, $traderName, $traderAddress, $idAddress, $idCustomer);
 
-        // Two flows can check the same new number at once and both try to
-        // INSERT against the unique key. Depending on debug settings core
-        // reports that as an exception or as a false return; either way
-        // the row exists now, so reload it and apply the result as update.
-        $saved = false;
-        try {
-            $saved = $check->save();
-        } catch (PrestaShopDatabaseException $e) {
-            $saved = false;
-        }
+        $saved = static::saveVatNumberCheck($check);
         if (!$saved) {
             $existing = static::findByNumber($normalizedNumber);
             if (!$existing) {
@@ -369,6 +360,20 @@ class VatNumberCheck extends ObjectModel
         if ($status === static::STATUS_VALID && $source === static::SOURCE_VIES) {
             $check->valid_request_id = $requestId;
             $check->valid_date = date('Y-m-d H:i:s');
+        }
+    }
+
+    /**
+     * @param VatNumberCheck $check
+     * @return bool
+     * @throws PrestaShopException
+     */
+    protected static function saveVatNumberCheck(VatNumberCheck $check): bool
+    {
+        try {
+            return $check->save();
+        } catch (PrestaShopDatabaseException $ignored) {
+            return false;
         }
     }
 
@@ -628,7 +633,7 @@ class VatNumberCheck extends ObjectModel
     public static function findAddresses(string $normalizedNumber, bool $liveOnly): array
     {
         $map = static::getAddressMap();
-        $found = isset($map[$normalizedNumber]) ? $map[$normalizedNumber] : [];
+        $found = $map[$normalizedNumber] ?? [];
         if ($liveOnly) {
             $found = array_values(array_filter($found, function (array $address): bool {
                 return !$address['deleted'];

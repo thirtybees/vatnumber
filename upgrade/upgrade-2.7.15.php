@@ -39,9 +39,5 @@ function upgrade_module_2_7_15(VatNumber $module): bool
         $result = $module->unregisterHook('displayAdminOrder') && $result;
     }
     $result = $module->installTab() && $result;
-    foreach (['AdminVatNumberHowTo', 'AdminVatNumberRejected'] as $className) {
-        $result = VatNumber::copyTabAccess((int) Tab::getIdFromClassName($className), 'AdminOrders') && $result;
-    }
-
     return (bool) $result;
 }
